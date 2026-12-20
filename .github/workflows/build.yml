@@ -1,5 +1,5 @@
 
-name: Build Smart Bodyguard ASI
+name: Package SmartBodyguard Zip
 
 on:
   push:
@@ -10,51 +10,29 @@ permissions:
   contents: write
 
 jobs:
-  build:
+  package:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
         with:
           ref: main
 
-      - name: Install MinGW-w64
+      - name: Create SmartBodyguard.zip
         run: |
-          sudo apt-get update
-          sudo apt-get install -y g++-mingw-w64-x86-64
-
-      - name: Create ScriptHookV Import Library
-        run: |
-          cat > ScriptHookV.def << 'EOF'
-          LIBRARY ScriptHookV.dll
-          EXPORTS
-              scriptRegister
-              scriptUnregister
-              scriptWait
-              nativeInit
-              nativePush64
-              nativeCall
-          EOF
-          x86_64-w64-mingw32-dlltool -d ScriptHookV.def -l libScriptHookV.a
-
-      - name: Compile SmartBodyguard.asi
-        run: |
-          mkdir -p docs
-          x86_64-w64-mingw32-g++ -O2 -std=c++17 -shared -static \
-            -static-libgcc -static-libstdc++ \
-            -o docs/SmartBodyguard.asi src/main.cpp \
-            -L. -lScriptHookV \
-            -Wl,--kill-at
-          cp docs/SmartBodyguard.asi SmartBodyguard.asi
+          mkdir -p SmartBodyguard
+          cp mod.json main.luau SmartBodyguard/
+          cd SmartBodyguard
+          zip -r ../SmartBodyguard.zip .
 
       - name: Upload Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: SmartBodyguard-asi
-          path: SmartBodyguard.asi
+          name: SmartBodyguard-zip
+          path: SmartBodyguard.zip
 
-      - name: Commit built ASI
+      - name: Commit Zip to Repo
         run: |
-          git config --global user.name "github-actions[bot]"
-          git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add SmartBodyguard.asi docs/SmartBodyguard.asi
-          git diff --quiet && git diff --staged --quiet || (git commit -m "Auto-build SmartBodyguard.asi [skip ci]" && git push)
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add SmartBodyguard.zip
+          git diff --quiet && git diff --staged --quiet || (git commit -m "Auto-package SmartBodyguard.zip [skip ci]" && git push)
