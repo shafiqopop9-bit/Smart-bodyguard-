@@ -1,13 +1,15 @@
 // SmartBodyguard.asi — GTA V iOS Port (5★ Port / Glue 5, ScriptHookV x64 ABI)
-// Registers in DllMain via ScriptHookV scriptRegister(hinst, ScriptLoop).
-// Auto-spawns 2 bodyguards: infinite health/ammo, kills hostile enemies only,
-// never attacks player, follows on foot + rides as passenger in player's car.
+// Controller Y (INPUT_FRONTEND_Y = 179) opens/closes menu.
+// D-Pad Up/Down = move, A = select, B = close.
+// Auto-spawns 2 bodyguards, infinite health/ammo, attacks enemies only,
+// follows player + rides as passenger in player's car.
 
 #include <windows.h>
 #include <cstdint>
 #include <cstring>
 #include <cmath>
 #include <cctype>
+#include <cstdio>
 #include <type_traits>
 
 struct Vec3 { float x, y, z; };
@@ -42,11 +44,20 @@ static uint64_t joaat(const char* s) {
     return h;
 }
 
-template <typename T>
-static inline void pushArg(T v) {
+static inline void pushArg(uint64_t v) { g_nativePush64(v); }
+static inline void pushArg(int32_t v)  { pushArg((uint64_t)(uint32_t)v); }
+static inline void pushArg(uint32_t v) { pushArg((uint64_t)v); }
+static inline void pushArg(bool v)     { pushArg((uint64_t)(v ? 1 : 0)); }
+static inline void pushArg(float v) {
     uint64_t slot = 0;
-    std::memcpy(&slot, &v, sizeof(T) < 8 ? sizeof(T) : 8);
-    g_nativePush64(slot);
+    std::memcpy(&slot, &v, sizeof(float));
+    pushArg(slot);
+}
+static inline void pushArg(const char* v) {
+    pushArg((uint64_t)(uintptr_t)v);
+}
+static inline void pushArg(int* v) {
+    pushArg((uint64_t)(uintptr_t)v);
 }
 
 template <typename R, typename... Args>
@@ -134,7 +145,12 @@ static int g_guards[MAX_GUARDS] = {0, 0};
 static uint64_t g_modelHash = 0;
 static int g_lastSlowTick = 0;
 static int g_lastSpawnTick = 0;
-static bool g_spawnNotified = false;
+
+static bool g_menuOpen = false;
+static int  g_menuIndex = 0;
+static bool g_autoRespawn = true;
+static bool g_carPassenger = true;
+static bool g_guardsInvincible = true;
 
 static bool isGuard(int ped) {
     for (int i = 0; i < MAX_GUARDS; ++i)
@@ -155,29 +171,28 @@ static void setupGuard(int bg, int player) {
     invoke<void>(joaat("SET_PED_MAX_HEALTH"), bg, 10000);
     invoke<void>(joaat("SET_ENTITY_HEALTH"), bg, 10000, 0);
     invoke<void>(joaat("SET_PED_ARMOUR"), bg, 500);
-    invoke<void>(joaat("SET_ENTITY_INVINCIBLE"), bg, true);
-    invoke<void>(joaat("SET_ENTITY_PROOFS"), bg, true, true, true, false, true, true, true, true);
+    if (g_guardsInvincible) {
+        invoke<void>(joaat("SET_ENTITY_INVINCIBLE"), bg, true);
+        invoke<void>(joaat("SET_ENTITY_PROOFS"), bg, true, true, true, false, true, true, true, true);
+    }
 
-    // Never attack player or friendly guards; same relationship group as player
     invoke<void>(joaat("SET_CAN_ATTACK_FRIENDLY"), bg, false, false);
     uint64_t playerRel = invoke<uint64_t>(joaat("GET_PED_RELATIONSHIP_GROUP_HASH"), player);
     if (playerRel != 0)
         invoke<void>(joaat("SET_PED_RELATIONSHIP_GROUP_HASH"), bg, playerRel);
 
-    // Follow player in group
     int group = invoke<int>(joaat("GET_PLAYER_GROUP"), 0);
     invoke<void>(joaat("SET_PED_AS_GROUP_MEMBER"), bg, group);
     invoke<void>(joaat("SET_PED_NEVER_LEAVES_GROUP"), bg, true);
     invoke<void>(joaat("SET_GROUP_SEPARATION_RANGE"), group, 500.0f);
 
-    // Combat AI
-    invoke<void>(joaat("SET_PED_COMBAT_ATTRIBUTES"), bg, 46, true); // AlwaysFight
-    invoke<void>(joaat("SET_PED_COMBAT_ATTRIBUTES"), bg, 5, true);  // Armed
-    invoke<void>(joaat("SET_PED_COMBAT_ATTRIBUTES"), bg, 1, true);  // CanUseVehicles
-    invoke<void>(joaat("SET_PED_COMBAT_ATTRIBUTES"), bg, 2, true);  // Drive-by
-    invoke<void>(joaat("SET_PED_COMBAT_ABILITY"), bg, 2);           // Professional
-    invoke<void>(joaat("SET_PED_COMBAT_MOVEMENT"), bg, 2);          // Offensive
-    invoke<void>(joaat("SET_PED_COMBAT_RANGE"), bg, 2);             // Far
+    invoke<void>(joaat("SET_PED_COMBAT_ATTRIBUTES"), bg, 46, true);
+    invoke<void>(joaat("SET_PED_COMBAT_ATTRIBUTES"), bg, 5, true);
+    invoke<void>(joaat("SET_PED_COMBAT_ATTRIBUTES"), bg, 1, true);
+    invoke<void>(joaat("SET_PED_COMBAT_ATTRIBUTES"), bg, 2, true);
+    invoke<void>(joaat("SET_PED_COMBAT_ABILITY"), bg, 2);
+    invoke<void>(joaat("SET_PED_COMBAT_MOVEMENT"), bg, 2);
+    invoke<void>(joaat("SET_PED_COMBAT_RANGE"), bg, 2);
     invoke<void>(joaat("SET_PED_SEEING_RANGE"), bg, 100.0f);
     invoke<void>(joaat("SET_PED_HEARING_RANGE"), bg, 100.0f);
     invoke<void>(joaat("SET_PED_ACCURACY"), bg, 100);
@@ -188,7 +203,6 @@ static void setupGuard(int bg, int player) {
     invoke<void>(joaat("SET_PED_CAN_BE_DRAGGED_OUT"), bg, false);
     invoke<void>(joaat("SET_BLOCKING_OF_NON_TEMPORARY_EVENTS"), bg, false);
 
-    // Weapons + infinite ammo
     uint64_t rifle = joaat("WEAPON_CARBINE_RIFLE");
     uint64_t pistol = joaat("WEAPON_PISTOL");
     invoke<void>(joaat("GIVE_WEAPON_TO_PED"), bg, rifle, 9999, false, true);
@@ -205,9 +219,8 @@ static int spawnGuard(int player, int slot) {
 
     if (veh != 0) {
         int seat = findFreeSeat(veh);
-        if (seat != -1) {
+        if (seat != -1)
             bg = invoke<int>(joaat("CREATE_PED_INSIDE_VEHICLE"), veh, 4, g_modelHash, seat, false, true);
-        }
     }
 
     if (bg == 0) {
@@ -224,6 +237,112 @@ static int spawnGuard(int player, int slot) {
     return bg;
 }
 
+static void clearGuards() {
+    for (int i = 0; i < MAX_GUARDS; ++i) {
+        int bg = g_guards[i];
+        if (bg != 0 && invoke<bool>(joaat("DOES_ENTITY_EXIST"), bg)) {
+            invoke<void>(joaat("SET_ENTITY_AS_MISSION_ENTITY"), bg, true, true);
+            invoke<void>(joaat("DELETE_PED"), &bg);
+        }
+        g_guards[i] = 0;
+    }
+}
+
+static void drawText(const char* text, float x, float y, float scale,
+                     int r, int g, int b, int a, bool center) {
+    invoke<void>(joaat("SET_TEXT_FONT"), 0);
+    invoke<void>(joaat("SET_TEXT_SCALE"), scale, scale);
+    invoke<void>(joaat("SET_TEXT_COLOUR"), r, g, b, a);
+    invoke<void>(joaat("SET_TEXT_DROP_SHADOW"));
+    invoke<void>(joaat("SET_TEXT_CENTRE"), center);
+    invoke<void>(joaat("BEGIN_TEXT_COMMAND_DISPLAY_TEXT"), "STRING");
+    invoke<void>(joaat("ADD_TEXT_COMPONENT_SUBSTRING_PLAYER_NAME"), text);
+    invoke<void>(joaat("END_TEXT_COMMAND_DISPLAY_TEXT"), x, y, 0);
+}
+
+static void drawMenu() {
+    const float x = 0.82f;
+    const float w = 0.28f;
+
+    invoke<void>(joaat("DRAW_RECT"), x, 0.42f, w, 0.38f, 0, 0, 0, 180, false);
+    invoke<void>(joaat("DRAW_RECT"), x, 0.25f, w, 0.05f, 20, 80, 160, 230, false);
+    drawText("SMART BODYGUARD", x, 0.24f, 0.42f, 255, 255, 255, 255, true);
+
+    char buf2[64], buf3[64], buf4[64];
+    const char* labels[6];
+    labels[0] = "Spawn Bodyguards";
+    labels[1] = "Clear Bodyguards";
+    std::snprintf(buf2, sizeof(buf2), "Auto-Respawn: %s", g_autoRespawn ? "ON" : "OFF");
+    labels[2] = buf2;
+    std::snprintf(buf3, sizeof(buf3), "Car Passenger: %s", g_carPassenger ? "ON" : "OFF");
+    labels[3] = buf3;
+    std::snprintf(buf4, sizeof(buf4), "Invincible: %s", g_guardsInvincible ? "ON" : "OFF");
+    labels[4] = buf4;
+    labels[5] = "Close Menu";
+
+    for (int i = 0; i < 6; ++i) {
+        float iy = 0.29f + i * 0.04f;
+        if (i == g_menuIndex) {
+            invoke<void>(joaat("DRAW_RECT"), x, iy + 0.015f, w - 0.02f, 0.035f, 255, 200, 0, 220, false);
+            drawText(labels[i], x, iy, 0.34f, 0, 0, 0, 255, true);
+        } else {
+            drawText(labels[i], x, iy, 0.34f, 255, 255, 255, 255, true);
+        }
+    }
+
+    drawText("Y: Close | A: Select | D-Pad: Move", x, 0.585f, 0.24f, 200, 200, 200, 255, true);
+}
+
+static void handleMenuInput(int player) {
+    // D-Pad Up (172) / Down (173)
+    if (invoke<bool>(joaat("IS_CONTROL_JUST_PRESSED"), 0, 172)) {
+        g_menuIndex = (g_menuIndex + 5) % 6;
+    }
+    if (invoke<bool>(joaat("IS_CONTROL_JUST_PRESSED"), 0, 173)) {
+        g_menuIndex = (g_menuIndex + 1) % 6;
+    }
+
+    // B / Cancel (177)
+    if (invoke<bool>(joaat("IS_CONTROL_JUST_PRESSED"), 0, 177)) {
+        g_menuOpen = false;
+        return;
+    }
+
+    // A / Accept (176)
+    if (invoke<bool>(joaat("IS_CONTROL_JUST_PRESSED"), 0, 176)) {
+        switch (g_menuIndex) {
+            case 0: {
+                for (int i = 0; i < MAX_GUARDS; ++i) {
+                    int bg = g_guards[i];
+                    bool alive = bg != 0 &&
+                        invoke<bool>(joaat("DOES_ENTITY_EXIST"), bg) &&
+                        !invoke<bool>(joaat("IS_PED_DEAD_OR_DYING"), bg, true);
+                    if (!alive) spawnGuard(player, i);
+                }
+                notify("Bodyguards Spawned");
+                break;
+            }
+            case 1:
+                clearGuards();
+                g_autoRespawn = false;
+                notify("Bodyguards Cleared");
+                break;
+            case 2:
+                g_autoRespawn = !g_autoRespawn;
+                break;
+            case 3:
+                g_carPassenger = !g_carPassenger;
+                break;
+            case 4:
+                g_guardsInvincible = !g_guardsInvincible;
+                break;
+            case 5:
+                g_menuOpen = false;
+                break;
+        }
+    }
+}
+
 static void ScriptLoop() {
     g_modelHash = joaat("s_m_y_blackops_01");
     invoke<void>(joaat("REQUEST_MODEL"), g_modelHash);
@@ -237,33 +356,25 @@ static void ScriptLoop() {
         g_scriptWait(100);
     }
 
-    notify("Smart Bodyguard Loaded");
-
-    bool prevF9 = false, prevF10 = false;
+    notify("Smart Bodyguard Loaded (Y = Menu)");
 
     while (true) {
         int now = invoke<int>(joaat("GET_GAME_TIMER"));
 
-        bool f9  = (GetAsyncKeyState(VK_F9)  & 0x8000) != 0;
-        bool f10 = (GetAsyncKeyState(VK_F10) & 0x8000) != 0;
-        if (f9 && !prevF9) {
-            for (int i = 0; i < MAX_GUARDS; ++i) {
-                if (!invoke<bool>(joaat("DOES_ENTITY_EXIST"), g_guards[i]))
-                    spawnGuard(player, i);
-            }
+        // Controller Y (INPUT_FRONTEND_Y = 179) toggles menu every frame
+        if (invoke<bool>(joaat("IS_CONTROL_JUST_PRESSED"), 0, 179)) {
+            g_menuOpen = !g_menuOpen;
+            g_menuIndex = 0;
         }
-        if (f10 && !prevF10) {
-            for (int i = 0; i < MAX_GUARDS; ++i) {
-                int bg = g_guards[i];
-                if (bg != 0 && invoke<bool>(joaat("DOES_ENTITY_EXIST"), bg)) {
-                    invoke<void>(joaat("SET_ENTITY_AS_MISSION_ENTITY"), bg, true, true);
-                    invoke<void>(joaat("DELETE_PED"), &bg);
-                }
-                g_guards[i] = 0;
-            }
-        }
-        prevF9 = f9; prevF10 = f10;
 
+        // Menu open: freeze player controls, handle input, draw every frame
+        if (g_menuOpen) {
+            invoke<void>(joaat("DISABLE_ALL_CONTROL_ACTIONS"), 0);
+            handleMenuInput(player);
+            drawMenu();
+        }
+
+        // Slow bodyguard logic every 250ms
         if (now - g_lastSlowTick >= 250) {
             g_lastSlowTick = now;
             bool playerInVeh = invoke<bool>(joaat("IS_PED_IN_ANY_VEHICLE"), player, false);
@@ -278,28 +389,24 @@ static void ScriptLoop() {
                     && !invoke<bool>(joaat("IS_PED_DEAD_OR_DYING"), bg, true);
 
                 if (!alive) {
-                    if (now - g_lastSpawnTick >= 2000) {
+                    if (g_autoRespawn && now - g_lastSpawnTick >= 2000) {
                         g_lastSpawnTick = now;
-                        if (spawnGuard(player, i) != 0 && !g_spawnNotified) {
-                            g_spawnNotified = true;
-                            notify("Smart Bodyguard: Guards Spawned");
-                        }
+                        spawnGuard(player, i);
                     }
                     continue;
                 }
 
-                // Infinite health refresh
-                invoke<void>(joaat("SET_ENTITY_HEALTH"), bg, 10000, 0);
-                invoke<void>(joaat("SET_ENTITY_INVINCIBLE"), bg, true);
+                if (g_guardsInvincible) {
+                    invoke<void>(joaat("SET_ENTITY_HEALTH"), bg, 10000, 0);
+                    invoke<void>(joaat("SET_ENTITY_INVINCIBLE"), bg, true);
+                }
 
                 Vec3 bPos = invoke<Vec3>(joaat("GET_ENTITY_COORDS"), bg, true);
                 float dPlayer = dist3(bPos, pPos);
 
-                // Group follow
                 invoke<void>(joaat("SET_PED_AS_GROUP_MEMBER"), bg, group);
 
-                // Car riding logic
-                if (playerInVeh && pVeh != 0) {
+                if (g_carPassenger && playerInVeh && pVeh != 0) {
                     bool bgInVeh = invoke<bool>(joaat("IS_PED_IN_ANY_VEHICLE"), bg, false);
                     if (!bgInVeh) {
                         if (dPlayer <= 25.0f) {
@@ -322,7 +429,6 @@ static void ScriptLoop() {
                     }
                 }
 
-                // Attack hostile enemies only (never player or other guards)
                 if (g_worldGetAllPeds) {
                     int peds[128];
                     int count = g_worldGetAllPeds(peds, 128);
