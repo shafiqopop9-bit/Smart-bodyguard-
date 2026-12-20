@@ -1,8 +1,8 @@
 
 // SmartBodyguard.asi — GTA V iOS Port (5★ Port / Glue 5, ScriptHookV x64 ABI)
-// Auto-opens menu on game start. Touch overlay + controller + keyboard safe.
-// D-Pad / Up-Down = navigate, A / Jump = select, B / Y / Esc = close.
-// Auto-spawns 2 bodyguards, infinite health/ammo, kills hostile enemies only,
+// Controller Y (INPUT_FRONTEND_Y = 179) opens/closes menu.
+// D-Pad Up/Down = move, A = select, B = close.
+// Auto-spawns 2 bodyguards, infinite health/ammo, attacks enemies only,
 // follows player + rides as passenger in player's car.
 
 #include <windows.h>
@@ -23,7 +23,6 @@ typedef uint64_t* (*nativeCall_t)();
 typedef int (*worldGetAllPeds_t)(int*, int);
 
 static HMODULE            g_self            = nullptr;
-static HMODULE            g_hook            = nullptr;
 static bool               g_registered      = false;
 static scriptRegister_t   g_scriptRegister  = nullptr;
 static scriptWait_t       g_scriptWait      = nullptr;
@@ -98,6 +97,7 @@ static HMODULE findHookModule() {
         HMODULE m = GetModuleHandleA(n);
         if (m && GetProcAddress(m, "scriptRegister")) return m;
     }
+
     HMODULE mainMod = GetModuleHandleA(nullptr);
     if (mainMod && GetProcAddress(mainMod, "scriptRegister")) return mainMod;
 
@@ -122,9 +122,9 @@ static HMODULE findHookModule() {
 
 static bool initHook() {
     if (g_scriptRegister && g_nativeCall) return true;
+
     HMODULE hook = findHookModule();
     if (!hook) return false;
-    g_hook = hook;
 
     g_scriptRegister  = (scriptRegister_t)GetProcAddress(hook, "scriptRegister");
     g_scriptWait      = (scriptWait_t)GetProcAddress(hook, "scriptWait");
@@ -141,44 +141,6 @@ static float dist3(const Vec3& a, const Vec3& b) {
     return std::sqrt(dx*dx + dy*dy + dz*dz);
 }
 
-// Check both frontend and gameplay control groups + disabled state
-static bool ctrlJustPressed(int ctrl) {
-    return invoke<bool>(joaat("IS_CONTROL_JUST_PRESSED"), 0, ctrl)
-        || invoke<bool>(joaat("IS_CONTROL_JUST_PRESSED"), 2, ctrl)
-        || invoke<bool>(joaat("IS_DISABLED_CONTROL_JUST_PRESSED"), 0, ctrl)
-        || invoke<bool>(joaat("IS_DISABLED_CONTROL_JUST_PRESSED"), 2, ctrl);
-}
-
-static bool keyJustPressed(int vk) {
-    return (GetAsyncKeyState(vk) & 0x8000) != 0;
-}
-
-static bool isMenuUp() {
-    return ctrlJustPressed(172) || ctrlJustPressed(188) || ctrlJustPressed(27)
-        || ctrlJustPressed(32)  || ctrlJustPressed(16)  || ctrlJustPressed(14)
-        || keyJustPressed(VK_UP);
-}
-
-static bool isMenuDown() {
-    return ctrlJustPressed(173) || ctrlJustPressed(187) || ctrlJustPressed(28)
-        || ctrlJustPressed(33)  || ctrlJustPressed(17)  || ctrlJustPressed(15)
-        || keyJustPressed(VK_DOWN);
-}
-
-static bool isMenuSelect() {
-    return ctrlJustPressed(176) || ctrlJustPressed(191) || ctrlJustPressed(201)
-        || ctrlJustPressed(22)  // A / Jump in gameplay
-        || keyJustPressed(VK_RETURN) || keyJustPressed(VK_SPACE);
-}
-
-static bool isMenuClose() {
-    return ctrlJustPressed(177) || ctrlJustPressed(194) || ctrlJustPressed(202)
-        || ctrlJustPressed(23)  // Y / Enter
-        || ctrlJustPressed(75)  // Vehicle exit / Y
-        || ctrlJustPressed(24)  // B / attack-reload fallback
-        || keyJustPressed(VK_ESCAPE) || keyJustPressed(VK_BACK);
-}
-
 static const int MAX_GUARDS = 2;
 static int g_guards[MAX_GUARDS] = {0, 0};
 static uint64_t g_modelHash = 0;
@@ -186,12 +148,10 @@ static int g_lastSlowTick = 0;
 static int g_lastSpawnTick = 0;
 
 static bool g_menuOpen = false;
-static bool g_menuAutoOpened = false;
 static int  g_menuIndex = 0;
 static bool g_autoRespawn = true;
 static bool g_carPassenger = true;
 static bool g_guardsInvincible = true;
-static bool g_autoOpenMenu = true;
 
 static bool isGuard(int ped) {
     for (int i = 0; i < MAX_GUARDS; ++i)
@@ -302,61 +262,55 @@ static void drawText(const char* text, float x, float y, float scale,
 }
 
 static void drawMenu() {
-    // Center-top placement so right-side touch A/B/X/Y and left D-pad stay visible
-    const float x = 0.45f;
-    const float w = 0.44f;
-    const float top = 0.12f;
-    const float rowH = 0.045f;
-    const int itemCount = 7;
+    const float x = 0.82f;
+    const float w = 0.28f;
 
-    invoke<void>(joaat("DRAW_RECT"), x, top + 0.02f, w, 0.055f, 20, 80, 160, 235, false);
-    drawText("SMART BODYGUARD MENU", x, top, 0.46f, 255, 255, 255, 255, true);
+    invoke<void>(joaat("DRAW_RECT"), x, 0.42f, w, 0.38f, 0, 0, 0, 180, false);
+    invoke<void>(joaat("DRAW_RECT"), x, 0.25f, w, 0.05f, 20, 80, 160, 230, false);
+    drawText("SMART BODYGUARD", x, 0.24f, 0.42f, 255, 255, 255, 255, true);
 
-    invoke<void>(joaat("DRAW_RECT"), x, top + 0.05f + (itemCount * rowH) / 2.0f,
-                 w, itemCount * rowH + 0.06f, 0, 0, 0, 190, false);
-
-    char bufAutoRespawn[64], bufCar[64], bufInv[64], bufAutoOpen[64];
-    const char* labels[7];
+    char buf2[64], buf3[64], buf4[64];
+    const char* labels[6];
     labels[0] = "Spawn Bodyguards";
     labels[1] = "Clear Bodyguards";
-    std::snprintf(bufAutoRespawn, sizeof(bufAutoRespawn), "Auto-Respawn: %s", g_autoRespawn ? "ON" : "OFF");
-    labels[2] = bufAutoRespawn;
-    std::snprintf(bufCar, sizeof(bufCar), "Car Passenger: %s", g_carPassenger ? "ON" : "OFF");
-    labels[3] = bufCar;
-    std::snprintf(bufInv, sizeof(bufInv), "Invincible Guards: %s", g_guardsInvincible ? "ON" : "OFF");
-    labels[4] = bufInv;
-    std::snprintf(bufAutoOpen, sizeof(bufAutoOpen), "Auto-Open on Start: %s", g_autoOpenMenu ? "ON" : "OFF");
-    labels[5] = bufAutoOpen;
-    labels[6] = "Close Menu";
+    std::snprintf(buf2, sizeof(buf2), "Auto-Respawn: %s", g_autoRespawn ? "ON" : "OFF");
+    labels[2] = buf2;
+    std::snprintf(buf3, sizeof(buf3), "Car Passenger: %s", g_carPassenger ? "ON" : "OFF");
+    labels[3] = buf3;
+    std::snprintf(buf4, sizeof(buf4), "Invincible: %s", g_guardsInvincible ? "ON" : "OFF");
+    labels[4] = buf4;
+    labels[5] = "Close Menu";
 
-    for (int i = 0; i < itemCount; ++i) {
-        float iy = top + 0.085f + i * rowH;
+    for (int i = 0; i < 6; ++i) {
+        float iy = 0.29f + i * 0.04f;
         if (i == g_menuIndex) {
-            invoke<void>(joaat("DRAW_RECT"), x, iy + 0.015f, w - 0.02f, rowH - 0.005f,
-                         255, 200, 0, 230, false);
+            invoke<void>(joaat("DRAW_RECT"), x, iy + 0.015f, w - 0.02f, 0.035f, 255, 200, 0, 220, false);
             drawText(labels[i], x, iy, 0.34f, 0, 0, 0, 255, true);
         } else {
             drawText(labels[i], x, iy, 0.34f, 255, 255, 255, 255, true);
         }
     }
 
-    drawText("D-Pad: Move  |  A: Select  |  B/Y: Close", x,
-             top + 0.11f + itemCount * rowH, 0.25f, 210, 210, 210, 255, true);
+    drawText("Y: Close | A: Select | D-Pad: Move", x, 0.585f, 0.24f, 200, 200, 200, 255, true);
 }
 
 static void handleMenuInput(int player) {
-    const int itemCount = 7;
-    if (isMenuUp()) {
-        g_menuIndex = (g_menuIndex + itemCount - 1) % itemCount;
+    // D-Pad Up (172) / Down (173)
+    if (invoke<bool>(joaat("IS_CONTROL_JUST_PRESSED"), 0, 172)) {
+        g_menuIndex = (g_menuIndex + 5) % 6;
     }
-    if (isMenuDown()) {
-        g_menuIndex = (g_menuIndex + 1) % itemCount;
+    if (invoke<bool>(joaat("IS_CONTROL_JUST_PRESSED"), 0, 173)) {
+        g_menuIndex = (g_menuIndex + 1) % 6;
     }
-    if (isMenuClose()) {
+
+    // B / Cancel (177)
+    if (invoke<bool>(joaat("IS_CONTROL_JUST_PRESSED"), 0, 177)) {
         g_menuOpen = false;
         return;
     }
-    if (isMenuSelect()) {
+
+    // A / Accept (176)
+    if (invoke<bool>(joaat("IS_CONTROL_JUST_PRESSED"), 0, 176)) {
         switch (g_menuIndex) {
             case 0: {
                 for (int i = 0; i < MAX_GUARDS; ++i) {
@@ -384,9 +338,6 @@ static void handleMenuInput(int player) {
                 g_guardsInvincible = !g_guardsInvincible;
                 break;
             case 5:
-                g_autoOpenMenu = !g_autoOpenMenu;
-                break;
-            case 6:
                 g_menuOpen = false;
                 break;
         }
@@ -406,33 +357,22 @@ static void ScriptLoop() {
         g_scriptWait(100);
     }
 
-    // Wait a moment so the game world settles, then auto-open menu once
-    g_scriptWait(1500);
-    if (g_autoOpenMenu && !g_menuAutoOpened) {
-        g_menuOpen = true;
-        g_menuAutoOpened = true;
-        g_menuIndex = 0;
-    }
-    notify("Smart Bodyguard Loaded (Menu Auto-Open)");
+    notify("Smart Bodyguard Loaded (Y = Menu)");
 
     while (true) {
         int now = invoke<int>(joaat("GET_GAME_TIMER"));
 
-        // Optional F10 / Escape toggle anytime
-        static bool prevToggle = false;
-        bool toggle = keyJustPressed(VK_F10) || ctrlJustPressed(23) || ctrlJustPressed(75);
-        if (toggle && !prevToggle && !g_menuOpen) {
-            g_menuOpen = true;
+        // Controller Y (INPUT_FRONTEND_Y = 179) toggles menu every frame
+        if (invoke<bool>(joaat("IS_CONTROL_JUST_PRESSED"), 0, 179)) {
+            g_menuOpen = !g_menuOpen;
             g_menuIndex = 0;
         }
-        prevToggle = toggle;
 
+        // Menu open: freeze player controls, handle input, draw every frame
         if (g_menuOpen) {
-            invoke<void>(joaat("SET_PLAYER_CONTROL"), player, false, 0);
+            invoke<void>(joaat("DISABLE_ALL_CONTROL_ACTIONS"), 0);
             handleMenuInput(player);
             drawMenu();
-        } else {
-            invoke<void>(joaat("SET_PLAYER_CONTROL"), player, true, 0);
         }
 
         // Slow bodyguard logic every 250ms
