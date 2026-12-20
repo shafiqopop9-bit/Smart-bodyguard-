@@ -1,8 +1,8 @@
 // SmartBodyguard.asi — GTA V iOS Port (5★ Port / Glue 5, ScriptHookV x64 ABI)
-// Controller Y (INPUT_FRONTEND_Y = 179) opens/closes menu.
-// D-Pad Up/Down = move, A = select, B = close.
-// Auto-spawns 2 bodyguards, infinite health/ammo, attacks enemies only,
-// follows player + rides as passenger in player's car.
+// Corrected control IDs: Y = 192 (INPUT_FRONTEND_RUP) and 204 (INPUT_FRONTEND_Y).
+// D-Pad Up = 188, Down = 187, A = 191/201, B = 194/202.
+// Controller Y opens/closes menu. Auto-spawns 2 bodyguards, infinite health/ammo,
+// attacks hostile enemies only, follows player + rides as passenger in player's car.
 
 #include <windows.h>
 #include <cstdint>
@@ -96,7 +96,6 @@ static HMODULE findHookModule() {
         HMODULE m = GetModuleHandleA(n);
         if (m && GetProcAddress(m, "scriptRegister")) return m;
     }
-
     HMODULE mainMod = GetModuleHandleA(nullptr);
     if (mainMod && GetProcAddress(mainMod, "scriptRegister")) return mainMod;
 
@@ -121,7 +120,6 @@ static HMODULE findHookModule() {
 
 static bool initHook() {
     if (g_scriptRegister && g_nativeCall) return true;
-
     HMODULE hook = findHookModule();
     if (!hook) return false;
 
@@ -140,6 +138,44 @@ static float dist3(const Vec3& a, const Vec3& b) {
     return std::sqrt(dx*dx + dy*dy + dz*dz);
 }
 
+// Correct GTA V control IDs from authoritative list.
+static const int CTRL_FRONTEND_RUP     = 192; // Xbox Y
+static const int CTRL_FRONTEND_Y       = 204; // Frontend Y
+static const int CTRL_FRONTEND_UP      = 188; // D-Pad Up
+static const int CTRL_FRONTEND_DOWN    = 187; // D-Pad Down
+static const int CTRL_FRONTEND_RDOWN   = 191; // A
+static const int CTRL_FRONTEND_ACCEPT  = 201; // A (frontend)
+static const int CTRL_FRONTEND_RRIGHT  = 194; // B
+static const int CTRL_FRONTEND_CANCEL  = 202; // B (frontend)
+
+static bool isControlJustPressed(int control) {
+    // Check both player (0) and frontend (2) control groups, plus disabled variant.
+    return invoke<bool>(joaat("IS_CONTROL_JUST_PRESSED"), 0, control)
+        || invoke<bool>(joaat("IS_CONTROL_JUST_PRESSED"), 2, control)
+        || invoke<bool>(joaat("IS_DISABLED_CONTROL_JUST_PRESSED"), 0, control)
+        || invoke<bool>(joaat("IS_DISABLED_CONTROL_JUST_PRESSED"), 2, control);
+}
+
+static bool isYJustPressed() {
+    return isControlJustPressed(CTRL_FRONTEND_RUP)
+        || isControlJustPressed(CTRL_FRONTEND_Y);
+}
+
+static bool isDpadUpJustPressed() {
+    return isControlJustPressed(CTRL_FRONTEND_UP);
+}
+static bool isDpadDownJustPressed() {
+    return isControlJustPressed(CTRL_FRONTEND_DOWN);
+}
+static bool isAJustPressed() {
+    return isControlJustPressed(CTRL_FRONTEND_RDOWN)
+        || isControlJustPressed(CTRL_FRONTEND_ACCEPT);
+}
+static bool isBJustPressed() {
+    return isControlJustPressed(CTRL_FRONTEND_RRIGHT)
+        || isControlJustPressed(CTRL_FRONTEND_CANCEL);
+}
+
 static const int MAX_GUARDS = 2;
 static int g_guards[MAX_GUARDS] = {0, 0};
 static uint64_t g_modelHash = 0;
@@ -151,6 +187,7 @@ static int  g_menuIndex = 0;
 static bool g_autoRespawn = true;
 static bool g_carPassenger = true;
 static bool g_guardsInvincible = true;
+static bool g_debugY = false;
 
 static bool isGuard(int ped) {
     for (int i = 0; i < MAX_GUARDS; ++i)
@@ -294,22 +331,17 @@ static void drawMenu() {
 }
 
 static void handleMenuInput(int player) {
-    // D-Pad Up (172) / Down (173)
-    if (invoke<bool>(joaat("IS_CONTROL_JUST_PRESSED"), 0, 172)) {
+    if (isDpadUpJustPressed()) {
         g_menuIndex = (g_menuIndex + 5) % 6;
     }
-    if (invoke<bool>(joaat("IS_CONTROL_JUST_PRESSED"), 0, 173)) {
+    if (isDpadDownJustPressed()) {
         g_menuIndex = (g_menuIndex + 1) % 6;
     }
-
-    // B / Cancel (177)
-    if (invoke<bool>(joaat("IS_CONTROL_JUST_PRESSED"), 0, 177)) {
+    if (isBJustPressed()) {
         g_menuOpen = false;
         return;
     }
-
-    // A / Accept (176)
-    if (invoke<bool>(joaat("IS_CONTROL_JUST_PRESSED"), 0, 176)) {
+    if (isAJustPressed()) {
         switch (g_menuIndex) {
             case 0: {
                 for (int i = 0; i < MAX_GUARDS; ++i) {
@@ -361,17 +393,25 @@ static void ScriptLoop() {
     while (true) {
         int now = invoke<int>(joaat("GET_GAME_TIMER"));
 
-        // Controller Y (INPUT_FRONTEND_Y = 179) toggles menu every frame
-        if (invoke<bool>(joaat("IS_CONTROL_JUST_PRESSED"), 0, 179)) {
+        // Y toggle detection with debug flash
+        if (isYJustPressed()) {
             g_menuOpen = !g_menuOpen;
             g_menuIndex = 0;
+            g_debugY = true;
+        } else {
+            g_debugY = false;
         }
 
-        // Menu open: freeze player controls, handle input, draw every frame
+        // When menu is open, freeze player controls and draw every frame
         if (g_menuOpen) {
             invoke<void>(joaat("DISABLE_ALL_CONTROL_ACTIONS"), 0);
             handleMenuInput(player);
             drawMenu();
+        }
+
+        // Debug indicator for Y press (shows for one frame when detected)
+        if (g_debugY) {
+            drawText("Y PRESSED", 0.5f, 0.05f, 0.5f, 255, 255, 0, 255, true);
         }
 
         // Slow bodyguard logic every 250ms
