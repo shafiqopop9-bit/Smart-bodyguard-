@@ -1,3 +1,4 @@
+
 name: Build Smart Bodyguard ASI
 
 on:
@@ -21,12 +22,27 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y g++-mingw-w64-x86-64
 
+      - name: Create ScriptHookV Import Library
+        run: |
+          cat > ScriptHookV.def << 'EOF'
+          LIBRARY ScriptHookV.dll
+          EXPORTS
+              scriptRegister
+              scriptUnregister
+              scriptWait
+              nativeInit
+              nativePush64
+              nativeCall
+          EOF
+          x86_64-w64-mingw32-dlltool -d ScriptHookV.def -l libScriptHookV.a
+
       - name: Compile SmartBodyguard.asi
         run: |
           mkdir -p docs
           x86_64-w64-mingw32-g++ -O2 -std=c++17 -shared -static \
             -static-libgcc -static-libstdc++ \
             -o docs/SmartBodyguard.asi src/main.cpp \
+            -L. -lScriptHookV \
             -Wl,--kill-at
           cp docs/SmartBodyguard.asi SmartBodyguard.asi
 
