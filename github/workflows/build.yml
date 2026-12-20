@@ -1,0 +1,42 @@
+name: Build Smart Bodyguard ASI
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install MinGW-w64
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y g++-mingw-w64-x86-64
+
+      - name: Compile SmartBodyguard.asi
+        run: |
+          mkdir -p docs
+          x86_64-w64-mingw32-g++ -O2 -std=c++17 -shared -static \
+            -static-libgcc -static-libstdc++ \
+            -o docs/SmartBodyguard.asi src/main.cpp \
+            -Wl,--kill-at
+          cp docs/SmartBodyguard.asi SmartBodyguard.asi
+
+      - name: Upload Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: SmartBodyguard-asi
+          path: SmartBodyguard.asi
+
+      - name: Commit built ASI
+        run: |
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add SmartBodyguard.asi docs/SmartBodyguard.asi
+          git diff --quiet && git diff --staged --quiet || (git commit -m "Auto-build SmartBodyguard.asi [skip ci]" && git push)
